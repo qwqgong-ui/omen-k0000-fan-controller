@@ -27,7 +27,14 @@ DEFAULT_SENSORS = ("CPU", "GPU", "SPD")
 DEFAULT_SPD_INTERVAL = 10.0
 DEFAULT_DECREASE_DELAY = 0.5
 SINGLE_FAN_BELOW_C = 45.0
+SINGLE_FAN_ENTER_C = 44.0
+SINGLE_FAN_EXIT_C = 52.0
+ULTRA_QUIET_ENTER_C = 30.0
+ULTRA_QUIET_EXIT_C = 38.0
+ULTRA_QUIET_SPD_LIMIT_C = 40.0
+STEP_DOWN_HYSTERESIS_C = 3.0
 QUIET_FAN_LEVEL = 15
+ULTRA_QUIET_FAN_LEVEL = 8
 
 PROFILE_TO_JSON_KEY = {
     "default": "SwFanControlCustomDefault",
@@ -405,10 +412,11 @@ class FanWriter:
         clamped = max(0, min(level, self.max_level))
         pwm = round((clamped / self.max_level) * 255) if self.max_level > 0 else 0
         pwm = max(0, min(pwm, 255))
-        if clamped == QUIET_FAN_LEVEL and self.max_level > 0:
+        if clamped in (QUIET_FAN_LEVEL, ULTRA_QUIET_FAN_LEVEL) and self.max_level > 0:
             # hp-wmi converts PWM -> level -> PWM -> level with integer
             # truncation. One extra level before the first conversion yields
-            # the requested 1500 RPM (PWM 71 with the 58-level table).
+            # the requested RPM (PWM 71 -> 1500 RPM, PWM 40 -> 800 RPM with
+            # the 58-level table).
             pwm = min(255, ((clamped + 1) * 255 + self.max_level - 1) // self.max_level)
         primary = next((path for path in self.pwm_paths if path.name == "pwm1"), None)
         primary = primary or (self.pwm_paths[0] if self.pwm_paths else None)
@@ -539,35 +547,114 @@ class Scheduler:
         # capped at 50 MB, which evicts anything worth reading long before
         # anyone goes looking for it.
         self.last_logged_decision: Optional[Tuple[int, int, bool]] = None
-        self.last_single_fan = False
+        self.last_single_fan: Optional[bool] = None
+        self.last_ultra_quiet: Optional[bool] = None
         self.last_log_at: Optional[float] = None
+        # Non-blocking sustained hold for step-downs and quiet-tier transitions.
+        self.decrease_hold_s = max(0.0, float(getattr(writer, "decrease_delay", 0.0)))
+        if hasattr(writer, "decrease_delay"):
+            writer.decrease_delay = 0.0
+        self.pending_decrease_since: Optional[float] = None
+        self.pending_single_since: Optional[float] = None
+        self.pending_ultra_quiet_since: Optional[float] = None
 
     def tick(self) -> SensorReading:
         raw = self.reader.read()
         if not raw:
             raise RuntimeError("all temperature sensor reads failed")
 
+        now = time.monotonic()
         smoothed = self.filter.update(raw)
         level, per_sensor = self.curve.target_level(smoothed)
-        # Raw temperatures restart the second fan immediately on crossing
-        # 45 C, even while EWMA still lies below the threshold.
-        single_fan = (
-            "CPU" in raw
-            and level <= QUIET_FAN_LEVEL
-            and all(
-                temp < SINGLE_FAN_BELOW_C
-                for readings in (raw, smoothed)
-                for sensor, temp in readings.items()
-                if sensor != "SPD"
-            )
-            and raw.get("SPD", 0.0) < 55.0
+        raw_level, raw_per_sensor = self.curve.target_level(raw)
+        spd_peak = max(raw.get("SPD", 0.0), smoothed.get("SPD", 0.0))
+        spd_ok = spd_peak < 55.0
+        spd_ultra_ok = spd_peak < ULTRA_QUIET_SPD_LIMIT_C
+        ir_ok = (
+            per_sensor.get("IR", 0) <= QUIET_FAN_LEVEL
+            and raw_per_sensor.get("IR", 0) <= QUIET_FAN_LEVEL
         )
-        if not single_fan and level <= QUIET_FAN_LEVEL:
-            raw_level, _ = self.curve.target_level(raw)
-            level = max(level, raw_level)
-        pwm = self.writer.apply_level(level, single_fan=single_fan)
+        non_spd_temps = [
+            temp
+            for readings in (raw, smoothed)
+            for sensor, temp in readings.items()
+            if sensor != "SPD"
+        ]
+        peak_temp = max(non_spd_temps) if non_spd_temps else 100.0
 
-        now = time.monotonic()
+        # 8 C hysteresis band on single-fan mode (enter <= 44 C, exit >= 52 C).
+        if self.last_single_fan is True:
+            single_fan = (
+                "CPU" in raw and spd_ok and ir_ok and peak_temp < SINGLE_FAN_EXIT_C
+            )
+            self.pending_single_since = None
+        else:
+            want_single = (
+                "CPU" in raw and spd_ok and ir_ok and peak_temp <= SINGLE_FAN_ENTER_C
+            )
+            if want_single:
+                if self.last_single_fan is None or self.decrease_hold_s <= 0:
+                    single_fan = True
+                else:
+                    if self.pending_single_since is None:
+                        self.pending_single_since = now
+                    single_fan = (now - self.pending_single_since) >= self.decrease_hold_s
+            else:
+                self.pending_single_since = None
+                single_fan = False
+
+        # 8 C hysteresis band on ultra-quiet 800 RPM single-fan mode
+        # (enter <= 30 C with SPD < 40 C, exit >= 38 C or SPD >= 40 C).
+        # On 8A4D firmware, sending {0, 0} via WMI 0x2e resets to BIOS auto
+        # (2100 RPM) and levels 1..2 trigger EC stall-recovery hunting; level 8
+        # (800 RPM, PWM 40) is the lowest stable silent fan speed.
+        if not single_fan:
+            ultra_quiet = False
+            self.pending_ultra_quiet_since = None
+        elif self.last_ultra_quiet is True:
+            ultra_quiet = spd_ultra_ok and peak_temp < ULTRA_QUIET_EXIT_C
+            self.pending_ultra_quiet_since = None
+        else:
+            want_ultra_quiet = spd_ultra_ok and peak_temp <= ULTRA_QUIET_ENTER_C
+            if want_ultra_quiet:
+                if self.last_ultra_quiet is None or self.decrease_hold_s <= 0:
+                    ultra_quiet = True
+                else:
+                    if self.pending_ultra_quiet_since is None:
+                        self.pending_ultra_quiet_since = now
+                    ultra_quiet = (
+                        now - self.pending_ultra_quiet_since
+                    ) >= self.decrease_hold_s
+            else:
+                self.pending_ultra_quiet_since = None
+                ultra_quiet = False
+
+        if single_fan:
+            level = ULTRA_QUIET_FAN_LEVEL if ultra_quiet else QUIET_FAN_LEVEL
+            self.pending_decrease_since = None
+        else:
+            if level <= QUIET_FAN_LEVEL:
+                level = max(level, raw_level)
+            # Instant ramp-up; hysteresis (3 C) + sustained hold on step-down.
+            if self.last_level is not None and level < self.last_level:
+                hyst_temps = {k: v + STEP_DOWN_HYSTERESIS_C for k, v in smoothed.items()}
+                hyst_level, _ = self.curve.target_level(hyst_temps)
+                if hyst_level >= self.last_level:
+                    level = self.last_level
+                    self.pending_decrease_since = None
+                elif self.decrease_hold_s > 0:
+                    if self.pending_decrease_since is None:
+                        self.pending_decrease_since = now
+                    if (now - self.pending_decrease_since) < self.decrease_hold_s:
+                        level = self.last_level
+                    else:
+                        self.pending_decrease_since = None
+                else:
+                    self.pending_decrease_since = None
+            else:
+                self.pending_decrease_since = None
+
+        pwm = self.writer.apply_level(level, single_fan=single_fan)
         decision = (level, pwm, single_fan)
         changed = level != self.last_level or single_fan != self.last_single_fan
         # A heartbeat tick only earns a line when the decision has moved since
@@ -594,6 +681,7 @@ class Scheduler:
             self.last_log_at = now
         self.last_level = level
         self.last_single_fan = single_fan
+        self.last_ultra_quiet = ultra_quiet
         self.ticks += 1
         return SensorReading(raw=raw, smoothed=smoothed)
 

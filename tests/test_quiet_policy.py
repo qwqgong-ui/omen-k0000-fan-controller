@@ -30,6 +30,57 @@ class QuietPolicyTest(unittest.TestCase):
     def outputs(self):
         return tuple(int(path.read_text()) for path in self.paths)
 
+    def test_30_or_below_runs_cpu_at_calibrated_800_and_stops_gpu(self):
+        self.reader.simulate = {"CPU": 28.0, "SPD": 30.0}
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (40, 0))
+        # Model the two integer round trips in hp-wmi with max_rpm=58.
+        level = 40 * 58 // 255
+        self.assertEqual((level * 255 // 58) * 58 // 255, 8)
+
+    def test_ultra_quiet_hysteresis_holds_until_38_then_exits_immediately(self):
+        self.reader.simulate = {"CPU": 28.0, "SPD": 30.0}
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (40, 0))
+
+        # Inside the [30 C .. 38 C) hysteresis band: keep 800 RPM.
+        self.reader.simulate["CPU"] = 36.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (40, 0))
+
+        # Raw temp hits 38 C: immediately step up to 1500 RPM without waiting for EWMA.
+        self.reader.simulate["CPU"] = 38.0
+        reading = self.scheduler.tick()
+        self.assertLess(reading.smoothed["CPU"], 38.0)
+        self.assertEqual(self.outputs(), (71, 0))
+
+    def test_ultra_quiet_exits_immediately_when_spd_reaches_40(self):
+        self.reader.simulate = {"CPU": 25.0, "SPD": 35.0}
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (40, 0))
+
+        self.reader.simulate["SPD"] = 40.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+    @patch("omen_k0000_fan_controller.cli.time.monotonic")
+    def test_cooling_to_ultra_quiet_waits_for_decrease_hold(self, monotonic):
+        monotonic.return_value = 100.0
+        self.reader.simulate = {"CPU": 40.0, "SPD": 30.0}
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+        # Drop raw & EWMA below 30 C; hold 0.5s before stepping down 1500 -> 800 RPM.
+        self.reader.simulate["CPU"] = 25.0
+        self.scheduler.filter.values["CPU"] = 25.0
+        monotonic.return_value = 100.2
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+        monotonic.return_value = 100.8
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (40, 0))
+
     def test_40_degrees_runs_cpu_at_calibrated_1500_and_stops_gpu(self):
         self.scheduler.tick()
         self.assertEqual(self.outputs(), (71, 0))
@@ -38,11 +89,19 @@ class QuietPolicyTest(unittest.TestCase):
         self.assertEqual((level * 255 // 58) * 58 // 255, 15)
 
     @patch("omen_k0000_fan_controller.cli.time.sleep")
-    def test_45_raw_restarts_gpu_without_waiting_for_ewma_or_delay(self, sleep):
+    def test_single_fan_hysteresis_and_52_raw_restarts_gpu_immediately(self, sleep):
         self.scheduler.tick()
-        self.reader.simulate["CPU"] = 45.0
+        self.assertEqual(self.outputs(), (71, 0))
+
+        # Inside the [44 C .. 52 C) hysteresis band: stay in single-fan 1500 RPM.
+        self.reader.simulate["CPU"] = 48.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+        # Crossing 52 C restarts the second fan immediately without waiting for EWMA or delay.
+        self.reader.simulate["CPU"] = 52.0
         reading = self.scheduler.tick()
-        self.assertLess(reading.smoothed["CPU"], 45)
+        self.assertLess(reading.smoothed["CPU"], 52.0)
         self.assertEqual(self.outputs(), (92, 92))
         sleep.assert_not_called()
 
@@ -68,12 +127,15 @@ class QuietPolicyTest(unittest.TestCase):
 
     @patch("omen_k0000_fan_controller.cli.time.sleep")
     def test_gpu_channel_updates_when_primary_pwm_is_unchanged(self, sleep):
-        self.writer.apply_level(15, single_fan=False)
-        self.writer.apply_level(15, single_fan=True)
+        writer = FanWriter(
+            self.paths, self.enable, 58, False, True, decrease_delay=0.5,
+        )
+        writer.apply_level(15, single_fan=False)
+        writer.apply_level(15, single_fan=True)
         self.assertEqual(self.outputs(), (71, 0))
         sleep.assert_called_once_with(0.5)
         sleep.reset_mock()
-        self.writer.apply_level(15, single_fan=False)
+        writer.apply_level(15, single_fan=False)
         self.assertEqual(self.outputs(), (71, 71))
         sleep.assert_not_called()
 
@@ -81,6 +143,8 @@ class QuietPolicyTest(unittest.TestCase):
         writer = FanWriter(self.paths[::-1], self.enable, 58, False, True, 0)
         writer.apply_level(15, single_fan=True)
         self.assertEqual(self.outputs(), (71, 0))
+        writer.apply_level(8, single_fan=True)
+        self.assertEqual(self.outputs(), (40, 0))
 
     def test_cleanup_restores_automatic_mode(self):
         self.scheduler.tick()
@@ -88,7 +152,7 @@ class QuietPolicyTest(unittest.TestCase):
         self.assertEqual(self.enable.read_text().strip(), "2")
 
     def test_only_spd_reading_cannot_stop_gpu(self):
-        self.reader.simulate = {"SPD": 40.0}
+        self.reader.simulate = {"SPD": 30.0}
         self.scheduler.tick()
         self.assertEqual(self.outputs(), (71, 71))
 
@@ -96,6 +160,8 @@ class QuietPolicyTest(unittest.TestCase):
         writer = FanWriter(self.paths[0], self.enable, 58, False, True, 0)
         writer.apply_level(15, single_fan=True)
         self.assertEqual(self.paths[0].read_text().strip(), "71")
+        writer.apply_level(8, single_fan=True)
+        self.assertEqual(self.paths[0].read_text().strip(), "40")
 
 
 if __name__ == "__main__":

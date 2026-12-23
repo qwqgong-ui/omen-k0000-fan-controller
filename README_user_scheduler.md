@@ -8,8 +8,9 @@
 - GPU 默认只在 dGPU 已经 `runtime_status=active` 时读取温度，D3/suspended 时跳过
 - SPD 默认发现 `spd5118` 温度，多个内存温度点取最高值，并且默认 10 秒读取一次
 - 默认加载 `SwFanControlCustomPerformance`
-- CPU/GPU 低于 45°C 时只运行 CPU 风扇，目标 1500 RPM（包括 40°C）；45°C 起恢复原双风扇曲线
-- SPD 达到 55°C 或 IR 曲线要求更高转速时恢复双风扇；判定同时检查原始温度和 EWMA，升温越过阈值立即恢复
+- 超低温超静音档：CPU/GPU ≤ 30°C 且 SPD < 40°C 时只运行 CPU 风扇，目标 **800 RPM**（PWM 40，GPU 扇 0 RPM）；回升至 ≥ 38°C 或 SPD ≥ 40°C 立即恢复 1500 RPM 单风扇（8°C 迟滞防抽搐）
+- 低温单风扇档：CPU/GPU ≤ 44°C 且 SPD < 55°C 时只运行 CPU 风扇，目标 **1500 RPM**（PWM 71，GPU 扇 0 RPM）；回升至 ≥ 52°C、SPD ≥ 55°C 或 IR 曲线要求更高转速时立即恢复原双风扇曲线（8°C 迟滞）
+- 降速采用 3°C 迟滞 + 非阻塞持续保持（`--decrease-delay`），升温立即响应不延迟
 - 通过 `/sys/class/hwmon/hwmon*/pwm1`、`pwm2` 和共享的 `pwm1_enable` 写入风扇档位
 - 退出时恢复 `pwm1_enable=2` 自动模式
 
@@ -93,9 +94,9 @@ SPD 指内存 SPD 温度，不是风扇转速。程序默认读取所有 `spd511
 85C -> 58
 ```
 
-低于 55C 时允许低温 1500 RPM 档位，55C 起恢复原 SPD 曲线。默认 `--spd-interval 10`，也就是 SPD 温度每 10 秒读取一次；要更低频可以调大这个值。
+低于 55C 时允许低温 1500 RPM 单风扇档位（SPD < 40C 且 CPU/GPU ≤ 30C 时允许进一步降至 800 RPM 超静音单风扇），55C 起恢复原双风扇 SPD 曲线。默认 `--spd-interval 10`，也就是 SPD 温度每 10 秒读取一次；要更低频可以调大这个值。
 
-1500 RPM 档针对本机 58 档上限补偿 `hp-wmi` 的整数截断，写入 PWM 71，实机已验证 `fan1_input=1500`、`fan2_input=0`。GPU 风扇收到 0 后约十秒停稳；该值由固件处理，实测速率以 `fan*_input` 为准。只有独立 `pwm2` 的内核可以单独停 GPU 风扇；旧内核仅能同时调速。GPU 温度无法发现时仍沿用现有跳过策略，只使用可读温度判断。
+针对本机 58 档上限补偿 `hp-wmi` 的双重整数截断：1500 RPM 写入 PWM 71（实测 `fan1_input=1500`、`fan2_input=0`），800 RPM 写入 PWM 40（实测 `fan1_input=800`、`fan2_input=0`）。在 8A4D 固件下，通过 WMI `0x2e` 发送 `{0, 0}` 是退出手动恢复 BIOS 自动模式的协议指令（性能档会自动拉高到 2100 RPM），而 1–2 档会触发 EC 堵转保护反复启停，因此 800 RPM（level 8）是本机通过 `hp-wmi` 可稳定维持的最低静音规范转速。只有独立 `pwm2` 的内核可以单独停 GPU 风扇；旧内核仅能同时调速。GPU 温度无法发现时仍沿用现有跳过策略，只使用可读温度判断。
 
 ## IR 状态
 
