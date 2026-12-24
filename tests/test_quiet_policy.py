@@ -173,6 +173,34 @@ class QuietPolicyTest(unittest.TestCase):
         self.scheduler.tick()
         self.assertEqual(self.outputs(), (255, 255))
 
+    def test_ir_interval_caches_reads_and_falls_back_on_error(self):
+        ir_file = self.directory / "temp1_input"
+        ir_file.write_text("27000\n")
+        reader = SensorReader(
+            paths={"IR": (ir_file,)},
+            enabled=("IR",),
+            gpu_temp_policy="active-only",
+            spd_interval=10.0,
+            ir_interval=5.0,
+        )
+
+        with (
+            patch(
+                "omen_k0000_fan_controller.cli.read_temp_c",
+                side_effect=[27.0, 31.0, OSError("transient")],
+            ) as mock_read,
+            patch(
+                "omen_k0000_fan_controller.cli.time.monotonic",
+                side_effect=[100.0, 103.0, 105.0, 110.5],
+            ),
+        ):
+            self.assertEqual(reader.read(), {"IR": 27.0})
+            self.assertEqual(reader.read(), {"IR": 27.0})
+            self.assertEqual(reader.read(), {"IR": 31.0})
+            self.assertEqual(reader.read(), {"IR": 31.0})
+
+        self.assertEqual(mock_read.call_count, 3)
+
     def test_high_temperature_keeps_maximum_cooling(self):
         self.reader.simulate["CPU"] = 95.0
         self.scheduler.tick()

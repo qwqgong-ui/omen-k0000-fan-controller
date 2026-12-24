@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "data/Hendricks_N20E.json"
 DEFAULT_SENSORS = ("CPU", "GPU", "SPD", "IR")
 DEFAULT_SPD_INTERVAL = 10.0
+DEFAULT_IR_INTERVAL = 5.0
 DEFAULT_DECREASE_DELAY = 0.5
 I2C_SLAVE = 0x0703
 I2C_SMBUS = 0x0720
@@ -315,11 +316,13 @@ class SensorReader:
         spd_interval: float,
         simulate: Optional[Mapping[str, float]] = None,
         spd_smbus_sensors: Sequence[SpdSmbusSensor] = (),
+        ir_interval: float = DEFAULT_IR_INTERVAL,
     ) -> None:
         self.paths = {sensor: tuple(sensor_paths) for sensor, sensor_paths in paths.items()}
         self.enabled = tuple(enabled)
         self.gpu_temp_policy = gpu_temp_policy
         self.spd_interval = max(0.0, spd_interval)
+        self.ir_interval = max(0.0, ir_interval)
         self.spd_smbus_sensors = tuple(spd_smbus_sensors)
         self.gpu_runtime_status_path = find_runtime_status_for_paths(self.paths.get("GPU", ()))
         self.gpu_skip_logged = False
@@ -343,6 +346,8 @@ class SensorReader:
             and self.spd_interval > 0
         ):
             logging.info("SPD temperature read interval: %.1fs", self.spd_interval)
+        if "IR" in self.enabled and self.paths.get("IR") and self.ir_interval > 0:
+            logging.info("IR temperature read interval: %.1fs", self.ir_interval)
 
     @classmethod
     def discover(
@@ -355,6 +360,7 @@ class SensorReader:
         gpu_temp_policy: str,
         spd_interval: float,
         simulate: Optional[Mapping[str, float]],
+        ir_interval: float = DEFAULT_IR_INTERVAL,
     ) -> "SensorReader":
         if simulate:
             return cls(
@@ -363,6 +369,7 @@ class SensorReader:
                 gpu_temp_policy=gpu_temp_policy,
                 spd_interval=spd_interval,
                 simulate=simulate,
+                ir_interval=ir_interval,
             )
 
         discovered = discover_temperature_sensors()
@@ -412,6 +419,7 @@ class SensorReader:
             gpu_temp_policy=gpu_temp_policy,
             spd_interval=spd_interval,
             spd_smbus_sensors=spd_smbus_sensors,
+            ir_interval=ir_interval,
         )
 
     def read(self) -> Dict[str, float]:
@@ -454,6 +462,9 @@ class SensorReader:
             if sensor == "SPD" and not self.should_read_spd(now):
                 readings[sensor] = self.cached_readings[sensor]
                 continue
+            if sensor == "IR" and not self.should_read_ir(now):
+                readings[sensor] = self.cached_readings[sensor]
+                continue
             values = []
             failed_paths = []
             for path in sensor_paths:
@@ -464,10 +475,10 @@ class SensorReader:
             if values:
                 value = max(values)
                 readings[sensor] = value
-                if sensor == "SPD":
+                if sensor in ("SPD", "IR"):
                     self.cached_readings[sensor] = value
                     self.last_read_at[sensor] = now
-            elif sensor == "SPD" and sensor in self.cached_readings:
+            elif sensor in ("SPD", "IR") and sensor in self.cached_readings:
                 readings[sensor] = self.cached_readings[sensor]
             for failed_path in failed_paths:
                 logging.warning("failed to read %s from %s", sensor, failed_path)
@@ -477,6 +488,11 @@ class SensorReader:
         if self.spd_interval <= 0 or "SPD" not in self.cached_readings:
             return True
         return now - self.last_read_at.get("SPD", 0.0) >= self.spd_interval
+
+    def should_read_ir(self, now: float) -> bool:
+        if self.ir_interval <= 0 or "IR" not in self.cached_readings:
+            return True
+        return now - self.last_read_at.get("IR", 0.0) >= self.ir_interval
 
     def gpu_is_runtime_active(self) -> bool:
         if self.gpu_runtime_status_path is None:
@@ -1161,6 +1177,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="read GPU temperature only when runtime_status is active, or always",
     )
     parser.add_argument("--ir-temp", help="explicit IR/surface temp*_input sysfs path")
+    parser.add_argument(
+        "--ir-interval",
+        type=float,
+        default=DEFAULT_IR_INTERVAL,
+        help="minimum seconds between IR temperature reads; default: 5",
+    )
     parser.add_argument("--hwmon", help="explicit hp hwmon directory")
     parser.add_argument(
         "--pwm",
@@ -1229,6 +1251,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gpu_temp_policy=args.gpu_temp_policy,
         spd_interval=args.spd_interval,
         simulate=args.simulate,
+        ir_interval=args.ir_interval,
     )
     writer = FanWriter.discover(
         args.hwmon,
