@@ -11,8 +11,11 @@ against the loaded table maximum.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import fcntl
 import json
 import logging
+import os
 import signal
 import sys
 import time
@@ -26,6 +29,20 @@ DEFAULT_CONFIG = ROOT / "data/Hendricks_N20E.json"
 DEFAULT_SENSORS = ("CPU", "GPU", "SPD")
 DEFAULT_SPD_INTERVAL = 10.0
 DEFAULT_DECREASE_DELAY = 0.5
+I2C_SLAVE = 0x0703
+I2C_SMBUS = 0x0720
+I2C_SMBUS_READ = 1
+I2C_SMBUS_BYTE_DATA = 2
+SPD5118_ADDRS = range(0x50, 0x58)
+SPD5118_REG_MR0 = 0x00
+SPD5118_REG_MR1 = 0x01
+SPD5118_REG_MR5 = 0x05
+SPD5118_REG_TS_LSB = 0x31
+SPD5118_REG_TS_MSB = 0x32
+SPD5118_MR0_DEVICE_TYPE = 0x51
+SPD5118_MR1_HUB_TS = 0x18
+SPD5118_MIN_VALID_C = -40.0
+SPD5118_MAX_VALID_C = 125.0
 SINGLE_FAN_BELOW_C = 45.0
 SINGLE_FAN_ENTER_C = 44.0
 SINGLE_FAN_EXIT_C = 52.0
@@ -177,6 +194,105 @@ class EwmaFilter:
         return result
 
 
+class _I2cSmbusData(ctypes.Union):
+    _fields_ = [
+        ("byte", ctypes.c_uint8),
+        ("word", ctypes.c_uint16),
+        ("block", ctypes.c_uint8 * 34),
+    ]
+
+
+class _I2cSmbusIoctlData(ctypes.Structure):
+    _fields_ = [
+        ("read_write", ctypes.c_uint8),
+        ("command", ctypes.c_uint8),
+        ("size", ctypes.c_uint32),
+        ("data", ctypes.POINTER(_I2cSmbusData)),
+    ]
+
+
+@dataclass(frozen=True)
+class SpdSmbusSensor:
+    dev_path: Path
+    addr: int
+
+    @property
+    def label(self) -> str:
+        return f"smbus:{self.dev_path}@0x{self.addr:02x}"
+
+    def read_c(self) -> float:
+        lsb = smbus_read_byte_data(self.dev_path, self.addr, SPD5118_REG_TS_LSB)
+        msb = smbus_read_byte_data(self.dev_path, self.addr, SPD5118_REG_TS_MSB)
+        temp_c = decode_spd5118_temp_c(lsb, msb)
+        if not (SPD5118_MIN_VALID_C <= temp_c <= SPD5118_MAX_VALID_C):
+            raise OSError(f"out-of-range SPD5118 temperature: {temp_c:.2f} C")
+        return temp_c
+
+
+def smbus_read_byte_data(dev_path: Path, addr: int, reg: int) -> int:
+    """Read one SMBus register byte without issuing any writes."""
+    fd = os.open(str(dev_path), os.O_RDONLY)
+    try:
+        fcntl.ioctl(fd, I2C_SLAVE, addr)
+        data = _I2cSmbusData()
+        payload = _I2cSmbusIoctlData(
+            read_write=I2C_SMBUS_READ,
+            command=reg & 0xFF,
+            size=I2C_SMBUS_BYTE_DATA,
+            data=ctypes.pointer(data),
+        )
+        fcntl.ioctl(fd, I2C_SMBUS, payload)
+        return int(data.byte)
+    finally:
+        os.close(fd)
+
+
+def decode_spd5118_temp_c(lsb: int, msb: int) -> float:
+    """Decode JEDEC JESD300 SPD5118 temperature registers (MR49/MR50)."""
+    raw = ((msb & 0x1F) << 8) | (lsb & 0xFF)
+    if raw & 0x1000:
+        raw -= 0x2000
+    return raw / 16.0
+
+
+def find_smbus_dev_paths(i2c_sysfs_root: Path = Path("/sys/bus/i2c/devices")) -> List[Path]:
+    paths: List[Path] = []
+    if not i2c_sysfs_root.exists():
+        return paths
+    for entry in sorted(i2c_sysfs_root.glob("i2c-*")):
+        suffix = entry.name[len("i2c-") :]
+        if not suffix.isdigit():
+            continue
+        adapter_name = read_optional_text(entry / "name").lower()
+        if "smbus" not in adapter_name:
+            continue
+        dev_path = Path(f"/dev/{entry.name}")
+        if dev_path.exists():
+            paths.append(dev_path)
+    return paths
+
+
+def discover_spd5118_smbus_sensors(
+    i2c_sysfs_root: Path = Path("/sys/bus/i2c/devices"),
+) -> Tuple[SpdSmbusSensor, ...]:
+    """Fallback read-only SPD5118 discovery when kernel hwmon cannot bind (e.g. SPD_WD)."""
+    found: List[SpdSmbusSensor] = []
+    for dev_path in find_smbus_dev_paths(i2c_sysfs_root):
+        for addr in SPD5118_ADDRS:
+            try:
+                mr0 = smbus_read_byte_data(dev_path, addr, SPD5118_REG_MR0)
+                mr1 = smbus_read_byte_data(dev_path, addr, SPD5118_REG_MR1)
+                if mr0 != SPD5118_MR0_DEVICE_TYPE or mr1 != SPD5118_MR1_HUB_TS:
+                    continue
+                mr5 = smbus_read_byte_data(dev_path, addr, SPD5118_REG_MR5)
+                if not (mr5 & 0x01):
+                    continue
+            except OSError:
+                continue
+            found.append(SpdSmbusSensor(dev_path=dev_path, addr=addr))
+    return tuple(found)
+
+
 class SensorReader:
     def __init__(
         self,
@@ -185,11 +301,13 @@ class SensorReader:
         gpu_temp_policy: str,
         spd_interval: float,
         simulate: Optional[Mapping[str, float]] = None,
+        spd_smbus_sensors: Sequence[SpdSmbusSensor] = (),
     ) -> None:
         self.paths = {sensor: tuple(sensor_paths) for sensor, sensor_paths in paths.items()}
         self.enabled = tuple(enabled)
         self.gpu_temp_policy = gpu_temp_policy
         self.spd_interval = max(0.0, spd_interval)
+        self.spd_smbus_sensors = tuple(spd_smbus_sensors)
         self.gpu_runtime_status_path = find_runtime_status_for_paths(self.paths.get("GPU", ()))
         self.gpu_skip_logged = False
         self.cached_readings: Dict[str, float] = {}
@@ -206,7 +324,11 @@ class SensorReader:
                     logging.warning(
                         "GPU runtime status not found; GPU temperature reads will be skipped"
                     )
-        if "SPD" in self.enabled and self.paths.get("SPD") and self.spd_interval > 0:
+        if (
+            "SPD" in self.enabled
+            and (self.paths.get("SPD") or self.spd_smbus_sensors)
+            and self.spd_interval > 0
+        ):
             logging.info("SPD temperature read interval: %.1fs", self.spd_interval)
 
     @classmethod
@@ -241,8 +363,18 @@ class SensorReader:
         for sensor in enabled:
             paths[sensor] = explicit[sensor] or discovered.get(sensor, ())
 
+        spd_smbus_sensors: Tuple[SpdSmbusSensor, ...] = ()
+        if "SPD" in enabled and not paths.get("SPD"):
+            spd_smbus_sensors = discover_spd5118_smbus_sensors()
+            if spd_smbus_sensors:
+                logging.info(
+                    "using read-only SMBus SPD5118 temperature sensor%s: %s",
+                    "s" if len(spd_smbus_sensors) > 1 else "",
+                    ", ".join(sensor.label for sensor in spd_smbus_sensors),
+                )
+
         found = {key: sensor_paths for key, sensor_paths in paths.items() if sensor_paths}
-        if not found:
+        if not found and not spd_smbus_sensors:
             raise RuntimeError(
                 "no enabled temperature sensors found; pass an explicit temp path or use --simulate"
             )
@@ -254,7 +386,11 @@ class SensorReader:
                 "s" if len(sensor_paths) > 1 else "",
                 ", ".join(str(path) for path in sensor_paths),
             )
-        missing = [sensor for sensor in enabled if not paths.get(sensor)]
+        missing = [
+            sensor
+            for sensor in enabled
+            if not paths.get(sensor) and not (sensor == "SPD" and spd_smbus_sensors)
+        ]
         if missing:
             logging.warning("missing sensors will be ignored: %s", ", ".join(missing))
         return cls(
@@ -262,6 +398,7 @@ class SensorReader:
             enabled=enabled,
             gpu_temp_policy=gpu_temp_policy,
             spd_interval=spd_interval,
+            spd_smbus_sensors=spd_smbus_sensors,
         )
 
     def read(self) -> Dict[str, float]:
@@ -275,6 +412,27 @@ class SensorReader:
         readings: Dict[str, float] = {}
         now = time.monotonic()
         for sensor, sensor_paths in self.paths.items():
+            if sensor == "SPD" and not sensor_paths and self.spd_smbus_sensors:
+                if not self.should_read_spd(now):
+                    readings[sensor] = self.cached_readings[sensor]
+                    continue
+                values: List[float] = []
+                failed_paths: List[str] = []
+                for smbus_sensor in self.spd_smbus_sensors:
+                    try:
+                        values.append(smbus_sensor.read_c())
+                    except OSError as exc:
+                        failed_paths.append(f"{smbus_sensor.label}: {exc}")
+                if values:
+                    value = max(values)
+                    readings[sensor] = value
+                    self.cached_readings[sensor] = value
+                    self.last_read_at[sensor] = now
+                elif sensor in self.cached_readings:
+                    readings[sensor] = self.cached_readings[sensor]
+                for failed_path in failed_paths:
+                    logging.warning("failed to read %s from %s", sensor, failed_path)
+                continue
             if not sensor_paths:
                 continue
             if sensor == "GPU" and self.gpu_temp_policy == "active-only":
@@ -283,8 +441,8 @@ class SensorReader:
             if sensor == "SPD" and not self.should_read_spd(now):
                 readings[sensor] = self.cached_readings[sensor]
                 continue
-            values: List[float] = []
-            failed_paths: List[str] = []
+            values = []
+            failed_paths = []
             for path in sensor_paths:
                 try:
                     values.append(read_temp_c(path))

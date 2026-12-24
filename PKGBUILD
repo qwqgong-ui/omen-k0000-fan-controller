@@ -2,7 +2,7 @@
 
 pkgname=omen-k0000-fan-controller
 pkgver=0.1.1
-pkgrel=5
+pkgrel=6
 pkgdesc='omen-k0000-fan-controller'
 arch=('any')
 url='https://github.com/qwqgong-ui/omen-k0000-fan-controller'
@@ -11,7 +11,7 @@ depends=('python')
 conflicts=('omen-8a4d-user-scheduler')
 replaces=('omen-8a4d-user-scheduler')
 source=("${pkgname}-${pkgver}.tar.gz")
-sha256sums=('5e5cd0f565b6f871d1ab513f37a18cd5bb6fea7d57c9764bf98a56f3254174a2')
+sha256sums=('e455fa551cb8657de0bc02a6db2d1d4831744d7f2f803de808af5660379b1468')
 
 package() {
   cd "${srcdir}/${pkgname}-${pkgver}"
