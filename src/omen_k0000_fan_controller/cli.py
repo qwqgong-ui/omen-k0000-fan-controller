@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Uni
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "data/Hendricks_N20E.json"
-DEFAULT_SENSORS = ("CPU", "GPU", "SPD")
+DEFAULT_SENSORS = ("CPU", "GPU", "SPD", "IR")
 DEFAULT_SPD_INTERVAL = 10.0
 DEFAULT_DECREASE_DELAY = 0.5
 I2C_SLAVE = 0x0703
@@ -46,9 +46,12 @@ SPD5118_MAX_VALID_C = 125.0
 SINGLE_FAN_BELOW_C = 45.0
 SINGLE_FAN_ENTER_C = 44.0
 SINGLE_FAN_EXIT_C = 52.0
+SINGLE_FAN_IR_ENTER_C = 33.0
+SINGLE_FAN_IR_EXIT_C = 36.0
 ULTRA_QUIET_ENTER_C = 30.0
 ULTRA_QUIET_EXIT_C = 38.0
 ULTRA_QUIET_SPD_LIMIT_C = 40.0
+ULTRA_QUIET_IR_LIMIT_C = 32.0
 STEP_DOWN_HYSTERESIS_C = 3.0
 QUIET_FAN_LEVEL = 15
 ULTRA_QUIET_FAN_LEVEL = 8
@@ -69,6 +72,15 @@ SPD_FAN_TABLE = [
     (75, 40),
     (80, 50),
     (85, 58),
+]
+IR_FAN_TABLE = [
+    (0, QUIET_FAN_LEVEL),
+    (36, 21),
+    (39, 24),
+    (42, 28),
+    (44, 33),
+    (47, 42),
+    (50, 58),
 ]
 
 
@@ -132,6 +144,7 @@ class FanCurve:
                 (SINGLE_FAN_BELOW_C, at_45),
                 *[(temp, level) for temp, level in table if temp > SINGLE_FAN_BELOW_C],
             ]
+        tables["IR"] = clamp_level_table(IR_FAN_TABLE, profile_max_level)
         tables["SPD"] = clamp_level_table(SPD_FAN_TABLE, profile_max_level)
         levels = [level for table in tables.values() for _, level in table]
         throttle_key = (
@@ -728,27 +741,38 @@ class Scheduler:
         spd_peak = max(raw.get("SPD", 0.0), smoothed.get("SPD", 0.0))
         spd_ok = spd_peak < 55.0
         spd_ultra_ok = spd_peak < ULTRA_QUIET_SPD_LIMIT_C
+        ir_peak = max(raw.get("IR", 0.0), smoothed.get("IR", 0.0))
         ir_ok = (
             per_sensor.get("IR", 0) <= QUIET_FAN_LEVEL
             and raw_per_sensor.get("IR", 0) <= QUIET_FAN_LEVEL
         )
-        non_spd_temps = [
+        ir_ultra_ok = ir_peak < ULTRA_QUIET_IR_LIMIT_C
+        core_temps = [
             temp
             for readings in (raw, smoothed)
             for sensor, temp in readings.items()
-            if sensor != "SPD"
+            if sensor not in ("SPD", "IR")
         ]
-        peak_temp = max(non_spd_temps) if non_spd_temps else 100.0
+        peak_temp = max(core_temps) if core_temps else 100.0
 
-        # 8 C hysteresis band on single-fan mode (enter <= 44 C, exit >= 52 C).
+        # 8 C hysteresis band on single-fan mode for CPU/GPU (enter <= 44 C,
+        # exit >= 52 C) and 3 C band for IR/surface (enter <= 33 C, exit >= 36 C).
         if self.last_single_fan is True:
             single_fan = (
-                "CPU" in raw and spd_ok and ir_ok and peak_temp < SINGLE_FAN_EXIT_C
+                "CPU" in raw
+                and spd_ok
+                and ir_ok
+                and ir_peak < SINGLE_FAN_IR_EXIT_C
+                and peak_temp < SINGLE_FAN_EXIT_C
             )
             self.pending_single_since = None
         else:
             want_single = (
-                "CPU" in raw and spd_ok and ir_ok and peak_temp <= SINGLE_FAN_ENTER_C
+                "CPU" in raw
+                and spd_ok
+                and ir_ok
+                and ir_peak <= SINGLE_FAN_IR_ENTER_C
+                and peak_temp <= SINGLE_FAN_ENTER_C
             )
             if want_single:
                 if self.last_single_fan is None or self.decrease_hold_s <= 0:
@@ -762,7 +786,8 @@ class Scheduler:
                 single_fan = False
 
         # 8 C hysteresis band on ultra-quiet 800 RPM single-fan mode
-        # (enter <= 30 C with SPD < 40 C, exit >= 38 C or SPD >= 40 C).
+        # (enter <= 30 C with SPD < 40 C and IR < 32 C, exit >= 38 C or
+        # SPD >= 40 C or IR >= 32 C).
         # On 8A4D firmware, sending {0, 0} via WMI 0x2e resets to BIOS auto
         # (2100 RPM) and levels 1..2 trigger EC stall-recovery hunting; level 8
         # (800 RPM, PWM 40) is the lowest stable silent fan speed.
@@ -770,10 +795,12 @@ class Scheduler:
             ultra_quiet = False
             self.pending_ultra_quiet_since = None
         elif self.last_ultra_quiet is True:
-            ultra_quiet = spd_ultra_ok and peak_temp < ULTRA_QUIET_EXIT_C
+            ultra_quiet = spd_ultra_ok and ir_ultra_ok and peak_temp < ULTRA_QUIET_EXIT_C
             self.pending_ultra_quiet_since = None
         else:
-            want_ultra_quiet = spd_ultra_ok and peak_temp <= ULTRA_QUIET_ENTER_C
+            want_ultra_quiet = (
+                spd_ultra_ok and ir_ultra_ok and peak_temp <= ULTRA_QUIET_ENTER_C
+            )
             if want_ultra_quiet:
                 if self.last_ultra_quiet is None or self.decrease_hold_s <= 0:
                     ultra_quiet = True
@@ -1106,7 +1133,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SENSORS,
         help=(
             "comma-separated sensors to monitor: CPU, GPU, SPD, IR, or ALL; "
-            "default: CPU,GPU,SPD"
+            "default: CPU,GPU,SPD,IR"
         ),
     )
     parser.add_argument(

@@ -120,6 +120,59 @@ class QuietPolicyTest(unittest.TestCase):
         self.scheduler.tick()
         self.assertEqual(self.outputs(), (145, 145))
 
+    def test_cool_ir_allows_ultra_quiet_and_exits_at_32(self):
+        self.reader.simulate = {"CPU": 28.0, "SPD": 30.0, "IR": 27.0}
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (40, 0))
+
+        self.reader.simulate["IR"] = 32.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+    @patch("omen_k0000_fan_controller.cli.time.monotonic")
+    def test_ir_single_fan_hysteresis_exits_at_36_and_reenters_at_33(self, monotonic):
+        monotonic.return_value = 100.0
+        self.reader.simulate = {"CPU": 35.0, "SPD": 35.0, "IR": 32.0}
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+        # Inside [33 C .. 36 C) band while already single-fan: keep 1500 RPM single fan.
+        self.reader.simulate["IR"] = 35.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+        # Reaching 36 C starts dual-fan immediately.
+        self.reader.simulate["IR"] = 36.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (92, 92))
+
+        # Dropping to 34 C stays in dual-fan (above 33 C re-entry threshold).
+        self.reader.simulate["IR"] = 34.0
+        self.scheduler.filter.values["IR"] = 34.0
+        monotonic.return_value = 105.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (92, 92))
+
+        # Dropping to 33 C waits for decrease_hold_s then returns to single-fan.
+        self.reader.simulate["IR"] = 33.0
+        self.scheduler.filter.values["IR"] = 33.0
+        monotonic.return_value = 105.2
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (92, 92))
+
+        monotonic.return_value = 106.0
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (71, 0))
+
+    def test_ir_smooth_ramp_47_and_50(self):
+        self.reader.simulate = {"CPU": 35.0, "SPD": 35.0, "IR": 47.0}
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (185, 185))
+
+        self.reader.simulate["IR"] = 50.5
+        self.scheduler.tick()
+        self.assertEqual(self.outputs(), (255, 255))
+
     def test_high_temperature_keeps_maximum_cooling(self):
         self.reader.simulate["CPU"] = 95.0
         self.scheduler.tick()
